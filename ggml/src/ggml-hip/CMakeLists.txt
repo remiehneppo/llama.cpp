@@ -51,8 +51,8 @@ if (GGML_HIP_RCCL)
     find_package(rccl REQUIRED)
 endif()
 
-if (${hip_VERSION} VERSION_LESS 6.3)
-    message(FATAL_ERROR "At least ROCM/HIP V6.3 is required")
+if (${hip_VERSION} VERSION_LESS 6.0)
+    message(FATAL_ERROR "At least ROCM/HIP V6.0 is required")
 endif()
 
 message(STATUS "HIP and hipBLAS found")
