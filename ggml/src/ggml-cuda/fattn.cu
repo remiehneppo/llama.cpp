@@ -681,7 +681,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (Q->ne[0] != 128 && !(Q->ne[0] == 64 && logit_softcap == 0.0f)) {
             return BEST_FATTN_KERNEL_NONE;
         }
-        static const bool gcn_fa_vec_spec = [] { const char * e = getenv("GGML_CUDA_GCN_FA_VEC_SPEC"); return !(e && e[0] == '0'); }();
+        static const bool gcn_fa_vec_spec = [] { const char * e = getenv("GGML_CUDA_GCN_FA_VEC_SPEC"); return e && e[0] == '1'; }();
         static const int64_t gcn_fa_vec_spec_min_kv = [] { const char * e = getenv("GGML_CUDA_GCN_FA_VEC_SPEC_MIN_KV"); return e ? atoll(e) : 4096; }();
         const bool is_quant_kv = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
         const bool gcn_spec_vec = gcn_fa_vec_spec && GGML_CUDA_CC_IS_GCN(cc) && !kv_rows && is_quant_kv && Q->ne[1] <= 8 && n_kv >= gcn_fa_vec_spec_min_kv;
