@@ -530,13 +530,34 @@ static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 }
 
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+template<int Mask>
+static __device__ __forceinline__ float ggml_gfx906_swizzle_f32(float v) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), Mask));
+}
+template<int Ctrl>
+static __device__ __forceinline__ float ggml_gfx906_dpp_f32(float v) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), Ctrl, 0xf, 0xf, false));
+}
+#endif
+
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float warp_reduce_sum(float x) {
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    if constexpr (width >= 64) { x += ggml_cuda_shfl_xor(x, 32, width); }
+    if constexpr (width >= 32) { x += ggml_gfx906_swizzle_f32<0x401f>(x); }
+    if constexpr (width >= 16) { x += ggml_gfx906_swizzle_f32<0x201f>(x); }
+    if constexpr (width >=  8) { x += ggml_gfx906_swizzle_f32<0x101f>(x); }
+    if constexpr (width >=  4) { x += ggml_gfx906_dpp_f32<0x4e>(x); }
+    if constexpr (width >=  2) { x += ggml_gfx906_dpp_f32<0xb1>(x); }
+    return x;
+#else
 #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
         x += ggml_cuda_shfl_xor(x, offset, width);
     }
     return x;
+#endif
 }
 
 template<int width = WARP_SIZE>
@@ -592,11 +613,21 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
 
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float warp_reduce_max(float x) {
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    if constexpr (width >= 64) { x = fmaxf(x, ggml_cuda_shfl_xor(x, 32, width)); }
+    if constexpr (width >= 32) { x = fmaxf(x, ggml_gfx906_swizzle_f32<0x401f>(x)); }
+    if constexpr (width >= 16) { x = fmaxf(x, ggml_gfx906_swizzle_f32<0x201f>(x)); }
+    if constexpr (width >=  8) { x = fmaxf(x, ggml_gfx906_swizzle_f32<0x101f>(x)); }
+    if constexpr (width >=  4) { x = fmaxf(x, ggml_gfx906_dpp_f32<0x4e>(x)); }
+    if constexpr (width >=  2) { x = fmaxf(x, ggml_gfx906_dpp_f32<0xb1>(x)); }
+    return x;
+#else
 #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
         x = fmaxf(x, ggml_cuda_shfl_xor(x, offset, width));
     }
     return x;
+#endif
 }
 
 template<typename T, int width = WARP_SIZE>
