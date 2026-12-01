@@ -3,6 +3,7 @@
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
+#include "fattn-gcn-dec.cuh"
 #include "fattn.cuh"
 
 #if !defined(GGML_USE_MUSA)
@@ -745,7 +746,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (Q->ne[0] != 128 && !(Q->ne[0] == 64 && logit_softcap == 0.0f)) {
             return BEST_FATTN_KERNEL_NONE;
         }
-        if (logit_softcap == 0.0f && Q->ne[1] == 1 && n_kv % FATTN_KQ_STRIDE == 0 &&
+        static const bool gcn_fa_vec_spec = [] { const char * e = getenv("GGML_CUDA_GCN_FA_VEC_SPEC"); return e && e[0] == '1'; }();
+        static const int64_t gcn_fa_vec_spec_min_kv = [] { const char * e = getenv("GGML_CUDA_GCN_FA_VEC_SPEC_MIN_KV"); return e ? atoll(e) : 4096; }();
+        const bool is_quant_kv = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
+        const bool gcn_spec_vec = gcn_fa_vec_spec && GGML_CUDA_CC_IS_GCN(cc) && !kv_rows && is_quant_kv && Q->ne[1] <= 8 && n_kv >= gcn_fa_vec_spec_min_kv;
+        if (logit_softcap == 0.0f && (Q->ne[1] == 1 || gcn_spec_vec) && n_kv % FATTN_KQ_STRIDE == 0 &&
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
         }
@@ -886,6 +891,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
+    if (ggml_cuda_gcn_fa_dec_supported(device, dst)) {
+        return ggml_nbytes(dst);
+    }
+
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -921,6 +930,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    if (ggml_cuda_gcn_fa_dec(ctx, dst)) {
+        return;
+    }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");

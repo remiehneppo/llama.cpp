@@ -322,10 +322,12 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
             if constexpr (bias_indexed) {
-                const int k = k_VKQ_0 + tid;
-                const float m = head_bias.add(__half2float(maskh[j*ne11 + tid]), ic0 + j, k);
-                KQ_reg[j] += slope*m;
-                KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
+                if (ncols == 1 || ic0 + j < int(ne01.z)) {
+                    const int k = k_VKQ_0 + tid;
+                    const float m = head_bias.add(__half2float(maskh[j*ne11 + tid]), ic0 + j, k);
+                    KQ_reg[j] += slope*m;
+                    KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
+                }
             }
 #pragma unroll
             for (int offset = bias_indexed ? 1 : nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {
@@ -579,7 +581,7 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
             fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true>;
         }
     }
-    if constexpr (cols_per_block == 1 && (D == 64 || D == 128) && !use_logit_softcap) {
+    if constexpr ((cols_per_block == 1 || cols_per_block == 2) && (D == 64 || D == 128) && !use_logit_softcap) {
         if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
             fattn_kernel = dst->src[5] ? flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, true>
                                        : flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, false>;
