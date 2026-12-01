@@ -808,7 +808,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
     if (ggml_cuda_gcn_fa_dec_supported(device, dst)) {
-        return 0;
+        return ggml_nbytes(dst);
     }
 
     const ggml_tensor * Q = dst->src[0];

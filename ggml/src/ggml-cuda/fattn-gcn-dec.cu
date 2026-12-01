@@ -272,18 +272,20 @@ static __global__ void __launch_bounds__(GCN_FA_D, 1) gcn_fa_dec_combine(
 }
 
 // =================================================================================================
-// gfx906 flash-decoding for D=256, G in {4, 6, 8}, q8_0 K/V, nq in [1..8] (Qwen3.5/3.8 + MTP verify)
+// gfx906 flash-decoding for D=256, G in {4, 6, 8}, q8_0 K + (q8_0 or q4_0) V, nq in [1..16]
+// (Qwen3.5/3.8 single-token decode + MTP / DFlash2 / Ngram speculative verify)
 // =================================================================================================
 #define GCN_FA256_D  256
 #define GCN_FA256_NB (GCN_FA256_D/32)   // 8 q8_0 blocks per row (272 bytes = two 136-byte halves)
 
-template <int G, int NT>
+template <int G, int NT, ggml_type VType>
 static __global__ void __launch_bounds__(NT, 2) gcn_fa_dec_split_256(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V, const half * __restrict__ mask,
         float * __restrict__ part, float2 * __restrict__ meta, const float scale, const int n_kv, const int n_head,
         const int nb01, const int nb02, const int nb11, const int nb12, const int nb21, const int nb22,
         const size_t mask_s1, const int n_split, const int tiles) {
 #if defined(GCN)
+    static_assert(VType == GGML_TYPE_Q8_0 || VType == GGML_TYPE_Q4_0, "unsupported VType");
     constexpr int D = GCN_FA256_D, NB = GCN_FA256_NB, NW = NT/64;
     const int chunk = blockIdx.x;
     const int kvh   = blockIdx.y;
@@ -319,12 +321,13 @@ static __global__ void __launch_bounds__(NT, 2) gcn_fa_dec_split_256(
     }
     __syncthreads();
 
-    // V mapping for D=256: 16 values per lane (half a q8_0 block), 16 lanes per row, RG=NT/16 rows at a time
+    // V mapping for D=256: 16 values per lane (half a 32-value block), 16 lanes per row, RG=NT/16 rows at a time
     constexpr int RG  = NT/16;
     constexpr int RPL = NT/RG;
+    constexpr int V_BS = (VType == GGML_TYPE_Q8_0) ? 34 : 18;
     const int l16 = tid & 15, rg = tid >> 4;
     const int vb  = l16 >> 1, hb = l16 & 1;
-    const int qbyte = 34*vb + 2 + 16*hb;
+    const int qbyte = (VType == GGML_TYPE_Q8_0) ? (34*vb + 2 + 16*hb) : (18*vb + 2);
     const int qal   = qbyte & ~3;
     const bool qsh  = (qbyte & 3) != 0;
 
@@ -453,16 +456,28 @@ static __global__ void __launch_bounds__(NT, 2) gcn_fa_dec_split_256(
             const char * vr = vbase + (size_t) kk*nb21;
             const gcn_u32x4 w4 = *(const gcn_u32x4 *) (vr + qal);
             uint32_t ww[5] = { w4.x, w4.y, w4.z, w4.w, qsh ? *(const uint32_t *) (vr + qal + 16) : 0u };
-            const float dv = __half2float(*(const half *) (vr + 34*vb));
+            const float dv = __half2float(*(const half *) (vr + V_BS*vb));
             const half2 dv2 = make_half2(dv, dv);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const uint32_t q = qsh ? __builtin_amdgcn_alignbyte(ww[j + 1], ww[j], 2) : ww[j];
+                uint32_t q = qsh ? __builtin_amdgcn_alignbyte(ww[j + 1], ww[j], 2) : ww[j];
+                if constexpr (VType == GGML_TYPE_Q4_0) {
+                    if (hb) q >>= 4;
 #pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    const half2 x2 = __hmul2(dv2, make_half2((float) (int8_t) (q >> (16*c)), (float) (int8_t) (q >> (16*c + 8))));
+                    for (int c = 0; c < 2; ++c) {
+                        const float v0 = (float) (((int) (q >> (16*c))     & 15) - 8);
+                        const float v1 = (float) (((int) (q >> (16*c + 8)) & 15) - 8);
+                        const half2 x2 = __hmul2(dv2, make_half2(v0, v1));
 #pragma unroll
-                    for (int g = 0; g < G; ++g) a2[g][2*j + c] = __hfma2(pg[g], x2, a2[g][2*j + c]);
+                        for (int g = 0; g < G; ++g) a2[g][2*j + c] = __hfma2(pg[g], x2, a2[g][2*j + c]);
+                    }
+                } else {
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const half2 x2 = __hmul2(dv2, make_half2((float) (int8_t) (q >> (16*c)), (float) (int8_t) (q >> (16*c + 8))));
+#pragma unroll
+                        for (int g = 0; g < G; ++g) a2[g][2*j + c] = __hfma2(pg[g], x2, a2[g][2*j + c]);
+                    }
                 }
             }
         }
@@ -545,10 +560,12 @@ static gcn_fa_dec_mode ggml_cuda_gcn_fa_dec_check(int device, const ggml_tensor 
     memcpy(&scale,    (const float *) dst->op_params + 0, sizeof(float));
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
+    const bool v_ok = (V->type == GGML_TYPE_Q8_0 && V->nb[0] == sizeof(block_q8_0)) ||
+                      (Q->ne[0] == GCN_FA256_D && V->type == GGML_TYPE_Q4_0 && V->nb[0] == sizeof(block_q4_0));
     if (Q->type != GGML_TYPE_F32 || Q->ne[3] != 1 || Q->nb[0] != sizeof(float) ||
-        K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0 || K->ne[0] != Q->ne[0] || V->ne[0] != Q->ne[0] ||
+        K->type != GGML_TYPE_Q8_0 || !v_ok || K->ne[0] != Q->ne[0] || V->ne[0] != Q->ne[0] ||
         K->ne[2] <= 0 || V->ne[2] != K->ne[2] || K->ne[3] != 1 || V->ne[3] != 1 ||
-        K->nb[0] != sizeof(block_q8_0) || V->nb[0] != sizeof(block_q8_0) || K->nb[1] % 4 != 0 || K->nb[2] % 4 != 0 ||
+        K->nb[0] != sizeof(block_q8_0) || K->nb[1] % 4 != 0 || K->nb[2] % 4 != 0 ||
         V->nb[1] % 2 != 0 || V->nb[2] % 2 != 0 ||
         !mask || mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) || mask->ne[2] != 1 || mask->ne[3] != 1 ||
         mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1] ||
@@ -561,7 +578,7 @@ static gcn_fa_dec_mode ggml_cuda_gcn_fa_dec_check(int device, const ggml_tensor 
     const int nq   = Q->ne[1];
 
     // Mode 1: Inkling-2 D=128, G=3, nq=1 (with optional indexed bias)
-    if (Q->ne[0] == GCN_FA_D && nq == 1 && Q->ne[2] == GCN_FA_G*K->ne[2] && (nt == 128 || nt == 256 || nt == 512)) {
+    if (Q->ne[0] == GCN_FA_D && nq == 1 && V->type == GGML_TYPE_Q8_0 && Q->ne[2] == GCN_FA_G*K->ne[2] && (nt == 128 || nt == 256 || nt == 512)) {
         static const int min_kv = [] { const char * e = getenv("GGML_CUDA_GCN_FA_DEC_MIN_KV"); return e ? atoi(e) : 6144; }();
         if (n_kv < min_kv) {
             return GCN_FA_DEC_NONE;
@@ -570,8 +587,8 @@ static gcn_fa_dec_mode ggml_cuda_gcn_fa_dec_check(int device, const ggml_tensor 
         return GCN_FA_DEC_D128_G3;
     }
 
-    // Mode 2: Qwen3.5/3.8 D=256, G in {4, 6, 8}, nq in [1..8] (no indexed bias)
-    if (Q->ne[0] == GCN_FA256_D && nq >= 1 && nq <= 8 && !ggml_flash_attn_ext_has_indexed_bias(dst) &&
+    // Mode 2: Qwen3.5/3.8 D=256, G in {4, 6, 8}, nq in [1..16], q8_0 K + (q8_0 or q4_0) V
+    if (Q->ne[0] == GCN_FA256_D && nq >= 1 && nq <= 16 && !ggml_flash_attn_ext_has_indexed_bias(dst) &&
         Q->ne[2] % K->ne[2] == 0) {
         const int g = Q->ne[2] / K->ne[2];
         if (g != 4 && g != 6 && g != 8) {
@@ -579,7 +596,10 @@ static gcn_fa_dec_mode ggml_cuda_gcn_fa_dec_check(int device, const ggml_tensor 
         }
         static const int min_kv_256_1 = [] { const char * e = getenv("GGML_CUDA_GCN_FA_DEC256_MIN_KV"); return e ? atoi(e) : 1024; }();
         static const int min_kv_256_m = [] { const char * e = getenv("GGML_CUDA_GCN_FA_DEC256_SPEC_MIN_KV"); return e ? atoi(e) : 512; }();
-        if (n_kv < (nq == 1 ? min_kv_256_1 : min_kv_256_m)) {
+        // When V is Q4_0, upstream fattn-vec has no q8_0-q4_0 kernel and would dequantize KV to F16;
+        // prefer gcn_fa_dec_split_256 for any n_kv >= 1 to avoid F16 conversion overhead and scratch VRAM.
+        const int min_kv_req = (V->type == GGML_TYPE_Q4_0) ? 1 : (nq == 1 ? min_kv_256_1 : min_kv_256_m);
+        if (n_kv < min_kv_req) {
             return GCN_FA_DEC_NONE;
         }
         out_g  = g;
@@ -638,15 +658,19 @@ bool ggml_cuda_gcn_fa_dec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return true;
     }
 
-    // Mode 2: D=256, G in {4, 6, 8}, nq in [1..8]
+    // Mode 2: D=256, G in {4, 6, 8}, nq in [1..16], q8_0 K + (q8_0 or q4_0) V
     ggml_cuda_pool_alloc<float>  part(ctx.pool(), (size_t) nq*n_split*n_head*GCN_FA256_D);
     ggml_cuda_pool_alloc<float2> meta(ctx.pool(), (size_t) nq*n_split*n_head);
     const dim3 grid(n_split, K->ne[2], nq);
     const size_t mask_s1 = mask->nb[1] / sizeof(half);
-#define GCN_FA256_LAUNCH(G_) gcn_fa_dec_split_256<G_, 256><<<grid, 256, 0, stream>>>((const char *) Q->data, (const char *) K->data, \
+#define GCN_FA256_LAUNCH(G_, VT_) gcn_fa_dec_split_256<G_, 256, VT_><<<grid, 256, 0, stream>>>((const char *) Q->data, (const char *) K->data, \
         (const char *) V->data, (const half *) mask->data, part.ptr, meta.ptr, scale, n_kv, n_head, (int) Q->nb[1], (int) Q->nb[2], \
         (int) K->nb[1], (int) K->nb[2], (int) V->nb[1], (int) V->nb[2], mask_s1, n_split, tiles)
-    if (g == 4) { GCN_FA256_LAUNCH(4); } else if (g == 8) { GCN_FA256_LAUNCH(8); } else { GCN_FA256_LAUNCH(6); }
+    if (V->type == GGML_TYPE_Q4_0) {
+        if (g == 4) { GCN_FA256_LAUNCH(4, GGML_TYPE_Q4_0); } else if (g == 8) { GCN_FA256_LAUNCH(8, GGML_TYPE_Q4_0); } else { GCN_FA256_LAUNCH(6, GGML_TYPE_Q4_0); }
+    } else {
+        if (g == 4) { GCN_FA256_LAUNCH(4, GGML_TYPE_Q8_0); } else if (g == 8) { GCN_FA256_LAUNCH(8, GGML_TYPE_Q8_0); } else { GCN_FA256_LAUNCH(6, GGML_TYPE_Q8_0); }
+    }
 #undef GCN_FA256_LAUNCH
     gcn_fa_dec_combine_256<<<dim3(n_head, nq, 1), GCN_FA256_D, 0, stream>>>(
             part.ptr, meta.ptr, sinks ? (const float *) sinks->data : nullptr,
